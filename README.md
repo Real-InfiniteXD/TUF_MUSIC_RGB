@@ -10,3 +10,9 @@ python TUF_Music_RGB.py
 ```
 
 Run as Administrator if you want keypress lighting to trigger while elevated windows (such as Task Manager) have focus.
+
+---
+
+## Support
+
+If you find TUF Music RGB useful, you can support development here: [Buy Me a Coffee](https://buymeacoffee.com/infinitexd)

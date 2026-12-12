@@ -1,11 +1,12 @@
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
-import sys, threading, time, json, os, math, queue, colorsys, ctypes, copy, struct, zlib
+import sys, threading, time, json, os, math, queue, colorsys, ctypes, copy, struct, zlib, webbrowser
 from ctypes import wintypes
 import numpy as np
 from TUF_Keyboard import TUFKeyboardController, PACKET_FORMATS
 
-APP_VERSION = "5.8"
+APP_VERSION = "5.9"
+SUPPORT_URL = "https://buymeacoffee.com/infinitexd"
 APP_NAME = "TUF Music RGB"
 APP_TITLE = "TUF MUSIC RGB"
 WATERMARK_TEXT = "INFINITE STUDIO"
@@ -1776,7 +1777,8 @@ class TUFMusicRGB:
         self.primary = "#000000"
         self.secondary = "#ff1e38"
         self.status = tk.StringVar(value="Ready — click Start Music Sync to capture system audio")
-        self.keyboard_status = tk.StringVar(value="Auto-Detect Ready (All TUF Models)")
+        self.keyboard_status = tk.StringVar(value="Detecting ASUS RGB Hardware...")
+        threading.Thread(target=self._probe_kb_hardware, daemon=True).start()
         self.presets = {}
 
         self.tray = Win32SystemTray(
@@ -2309,9 +2311,14 @@ class TUFMusicRGB:
         hw_row1 = tk.Frame(self.hw_drawer, bg=BG_PANEL_ALT)
         hw_row1.pack(fill="x", pady=(0, 6))
         tk.Label(hw_row1, text="Driver Protocol:", bg=BG_PANEL_ALT, fg=TEXT_SECONDARY, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
-        prof_box = ttk.Combobox(hw_row1, textvariable=self.packet_fmt, values=PACKET_FORMATS, state="readonly", width=44)
+        prof_box = ttk.Combobox(hw_row1, textvariable=self.packet_fmt, values=PACKET_FORMATS, state="readonly", width=42)
         prof_box.pack(side="left")
         self.packet_fmt.trace_add("write", lambda *_: self._save_config())
+        tk.Button(
+            hw_row1, text="↻ Detect", command=lambda: threading.Thread(target=self._probe_kb_hardware, daemon=True).start(),
+            bg=BG_INPUT, fg=CYBER_CYAN, relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 8, "bold"), cursor="hand2"
+        ).pack(side="left", padx=(6, 0))
 
         for lbl, hex_c, bg_c in (
             ("Test Red", "#ff1e38", "#6e101c"),
@@ -2422,15 +2429,34 @@ class TUFMusicRGB:
             bg=BG_APP, fg=TEXT_MUTED, font=("Segoe UI", 7, "bold")
         ).pack(side="left")
         tk.Button(
+            footer, text="☕ Support Me", command=self._open_support_url,
+            bg="#2b2109", fg=SOLAR_AMBER, activebackground=SOLAR_AMBER, activeforeground="#08090d",
+            relief="flat", padx=11, pady=2, font=("Segoe UI", 7, "bold"),
+            highlightthickness=1, highlightbackground=SOLAR_AMBER, cursor="hand2"
+        ).pack(side="right")
+        tk.Button(
             footer, text="SAVE SETTINGS", command=self._save_config,
             bg=BG_CARD, fg=TEXT_PRIMARY, activebackground=BG_INPUT, activeforeground=TEXT_PRIMARY,
             relief="flat", padx=12, pady=2, font=("Segoe UI", 7, "bold"),
             highlightthickness=1, highlightbackground=BORDER_ACCENT, cursor="hand2"
-        ).pack(side="right")
+        ).pack(side="right", padx=(0, 8))
         tk.Label(
             footer, text=f"by {WATERMARK_TEXT}",
             bg=BG_APP, fg="#363e57", font=("Segoe UI", 7, "bold")
         ).pack(side="right", padx=(0, 12))
+
+    def _probe_kb_hardware(self):
+        try:
+            detected = self.kb.detect_hardware()
+            self.root.after(0, lambda: self.keyboard_status.set(detected))
+        except Exception:
+            pass
+
+    def _open_support_url(self):
+        try:
+            webbrowser.open(SUPPORT_URL)
+        except Exception as e:
+            messagebox.showinfo("Support Infinite Studio", f"Support link:\n{SUPPORT_URL}\n\n({e})")
 
     def _toggle_hw_drawer(self):
         self._hw_drawer_open = not self._hw_drawer_open

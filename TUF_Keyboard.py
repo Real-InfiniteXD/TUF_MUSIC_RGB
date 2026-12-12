@@ -12,8 +12,8 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 IOCTL_ATKACPI_METHOD = 0x0022240C
 
-# ASUS TUF WMI Device IDs
-# Verified on FX706HF: ONLY 0x00100056 is written; 0x00100057 is NEVER touched.
+# ASUS TUF / Gaming WMI Device IDs
+# Verified on FX706HF: ONLY 0x00100056 or 0x0010005A is written; 0x00100057 is NEVER touched.
 ASUS_WMI_DEVID_TUF_RGB_MODE = 0x00100056   # TUF RGB Gen 1 (FX505/705/506/706/706HF/507/707, FA506/706/507/707, Dash F15)
 ASUS_WMI_DEVID_TUF_RGB_MODE2 = 0x0010005A  # TUF RGB Gen 2 (2024-2026 TUF A15/A17/F15/F17/A16/F16/A14)
 
@@ -21,12 +21,19 @@ DEVICE_PATHS = [
     r"\\.\ATKACPI",
     r"\\.\ASUSOptimization",
     r"\\.\ASUSSystemControlInterface",
+    r"\\.\ASUSSystemControlInterfaceV3",
+    r"\\.\ASUSACPI",
 ]
 
-# ASUS Aura HID (USB / I2C-HID ITE5570 / ITE8910 on newer TUF A16/F16/A14 models)
+# ASUS Aura HID (USB / I2C-HID ITE5570 / ITE8910 / ITE51368 on TUF A16/F16/A14 & ROG/Gaming models)
 ASUS_VENDOR_ID = 0x0B05
 ASUS_AURA_USAGE_PAGE = 0xFF31
-ASUS_TUF_HID_PIDS = {0x19B6, 0x1866, 0x1A30, 0x1854, 0x1869, 0x18C6, 0x193B, 0x1B30}
+ASUS_LAMPARRAY_USAGE_PAGE = 0x0059
+ASUS_TUF_HID_PIDS = {
+    0x1854, 0x1866, 0x1869, 0x186C, 0x1876,
+    0x18C6, 0x18C7, 0x193B, 0x19B6, 0x19B7,
+    0x1A30, 0x1A31, 0x1B30, 0x1B31, 0x1C30,
+}
 
 MODE_MAP = {
     "Static": 0,
@@ -114,8 +121,12 @@ class _HIDP_CAPS(ctypes.Structure):
     ]
 
 
-def _find_asus_aura_hid_path() -> tuple[str | None, int]:
-    """Scans Win32 HID interfaces for ASUS (VID 0x0B05) Aura Backlight (UsagePage 0xFF31)."""
+def _find_asus_aura_hid_info() -> tuple[str | None, int, int, int]:
+    """
+    Scans Win32 HID interfaces for ASUS (VID 0x0B05) Aura Backlight (UsagePage 0xFF31)
+    or known TUF/ROG keyboard backlight PIDs.
+    Returns (device_path, product_id, feature_report_len, output_report_len).
+    """
     try:
         hid = ctypes.WinDLL("hid")
         setupapi = ctypes.WinDLL("setupapi")
@@ -154,10 +165,9 @@ def _find_asus_aura_hid_path() -> tuple[str | None, int]:
             ctypes.byref(hid_guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
         )
         if not dev_info or dev_info == INVALID_HANDLE_VALUE:
-            return None, 0
+            return None, 0, 64, 64
 
-        fallback_path = None
-        fallback_pid = 0
+        best_candidates: list[tuple[int, str, int, int, int]] = []
         try:
             idx = 0
             if_data = _SP_DEVICE_INTERFACE_DATA()
@@ -202,11 +212,13 @@ def _find_asus_aura_hid_path() -> tuple[str | None, int]:
                             try:
                                 caps = _HIDP_CAPS()
                                 if hid.HidP_GetCaps(ppd, ctypes.byref(caps)) >= 0:
+                                    feat_len = max(16, int(caps.FeatureReportByteLength or 64))
+                                    out_len = max(16, int(caps.OutputReportByteLength or 64))
                                     if caps.UsagePage == ASUS_AURA_USAGE_PAGE:
-                                        return dev_path, attrs.ProductID
-                                    if attrs.ProductID in ASUS_TUF_HID_PIDS and fallback_path is None:
-                                        fallback_path = dev_path
-                                        fallback_pid = attrs.ProductID
+                                        prio = 0 if attrs.ProductID in ASUS_TUF_HID_PIDS else 1
+                                        best_candidates.append((prio, dev_path, attrs.ProductID, feat_len, out_len))
+                                    elif attrs.ProductID in ASUS_TUF_HID_PIDS and caps.UsagePage >= 0xFF00:
+                                        best_candidates.append((2, dev_path, attrs.ProductID, feat_len, out_len))
                             finally:
                                 hid.HidD_FreePreparsedData(ppd)
                 finally:
@@ -214,17 +226,22 @@ def _find_asus_aura_hid_path() -> tuple[str | None, int]:
         finally:
             setupapi.SetupDiDestroyDeviceInfoList(dev_info)
 
-        return fallback_path, fallback_pid
+        if best_candidates:
+            best_candidates.sort(key=lambda item: item[0])
+            _, p, pid, fl, ol = best_candidates[0]
+            return p, pid, fl, ol
+        return None, 0, 64, 64
     except Exception:
-        return None, 0
+        return None, 0, 64, 64
 
 
 class TUFKeyboardController:
     """
     Universal ASUS TUF Gaming RGB Keyboard Controller:
       1. WMI Gen 1 (0x00100056): FX505, FX705, FX506, FA506, FX706 (FX706HF), FA706, FX507, FA507, FX707, FA707, Dash F15.
-      2. WMI Gen 2 (0x0010005A): Newer 2024-2026 TUF Gaming A15/A17/F15/F17/A16/F16/A14 models.
-      3. ASUS Aura HID (0x0B05 / 0xFF31): I2C-HID / USB-HID TUF models (A16 FA608, F16 FX608, A14 FA401, ITE5570).
+      2. WMI Gen 2 (0x0010005A): 2024-2026 TUF Gaming A15/A17/F15/F17/A16/F16/A14 models.
+      3. ASUS Aura HID (0x0B05 / 0xFF31): I2C-HID / USB-HID TUF & ROG models (A16 FA608, F16 FX608, A14 FA401, ITE5570/8910)
+         with automatic Windows Dynamic Lighting / LampArray release handshake so hardware RGB responds immediately.
     Note: 0x00100057 is NEVER written.
     """
 
@@ -235,8 +252,12 @@ class TUFKeyboardController:
         self._hid_handle = None
         self._hid_path = None
         self._hid_pid = 0
+        self._hid_feat_len = 64
+        self._hid_out_len = 64
+        self._hid_initialized = False
         self._hid_dll = None
         self._auto_backend = None
+        self._detected_label = "Auto-Detect Ready (All TUF Models)"
 
     def _open_wmi_device(self) -> tuple[bool, str]:
         if self._handle and self._handle != INVALID_HANDLE_VALUE:
@@ -288,7 +309,8 @@ class TUFKeyboardController:
             return False, 0
 
         val = struct.unpack_from("<I", out_arr.raw, 0)[0]
-        present = bool(val & 0x00010000) or (val not in (0, 0xFFFFFFFF))
+        # Bit 16 (0x00010000) indicates device presence in ASUS ATKACPI DSTS
+        present = bool(val & 0x00010000) or (val not in (0, 0xFFFFFFFF, 0xFFFFFFFE))
         return present, val
 
     def _send_raw_devs(self, payload_bytes: bytes) -> tuple[bool, int, str]:
@@ -324,7 +346,7 @@ class TUFKeyboardController:
         if self._hid_handle and self._hid_handle != INVALID_HANDLE_VALUE:
             return True, f"HID 0x{self._hid_pid:04X}"
 
-        path, pid = _find_asus_aura_hid_path()
+        path, pid, feat_len, out_len = _find_asus_aura_hid_info()
         if not path:
             return False, "No ASUS Aura HID (0x0B05/0xFF31) device found"
 
@@ -344,7 +366,37 @@ class TUFKeyboardController:
         self._hid_handle = h
         self._hid_path = path
         self._hid_pid = pid
+        self._hid_feat_len = feat_len
+        self._hid_out_len = out_len
+        self._hid_initialized = False
         return True, f"HID 0x{pid:04X}"
+
+    def _send_hid_packet(self, hid_dll, report_bytes: bytes) -> bool:
+        flen = max(len(report_bytes), self._hid_feat_len)
+        padded = report_bytes.ljust(flen, b"\x00")
+        buf = ctypes.create_string_buffer(padded, flen)
+        if bool(hid_dll.HidD_SetFeature(self._hid_handle, buf, flen)):
+            return True
+        olen = max(len(report_bytes), self._hid_out_len)
+        opadded = report_bytes.ljust(olen, b"\x00")
+        obuf = ctypes.create_string_buffer(opadded, olen)
+        written = wintypes.DWORD(0)
+        return bool(kernel32.WriteFile(self._hid_handle, obuf, olen, ctypes.byref(written), None))
+
+    def _wake_aura_hid_controller(self, hid_dll):
+        """
+        Switches ITE5570 / Aura HID controllers out of Windows Dynamic Lighting (LampArray)
+        into direct Aura hardware control mode so color packets take effect immediately.
+        """
+        if self._hid_initialized:
+            return
+        self._hid_initialized = True
+        try:
+            # Release Windows LampArray / enable autonomous Aura mode (0x46 0x01 & 0x5D 0xBD 0x01)
+            self._send_hid_packet(hid_dll, bytes([0x46, 0x01]))
+            self._send_hid_packet(hid_dll, bytes([0x5D, 0xBD, 0x01]))
+        except Exception:
+            pass
 
     def _send_aura_hid_color(self, r: int, g: int, b: int, mode_id: int) -> tuple[bool, str]:
         ok, msg = self._open_hid_device()
@@ -359,37 +411,28 @@ class TUFKeyboardController:
                 self._hid_dll = hid
             hid = self._hid_dll
 
-            pkt = bytearray(64)
-            pkt[0] = 0x5D
-            pkt[1] = 0xB3
-            pkt[2] = 0x00
-            pkt[3] = mode_id & 0xFF
-            pkt[4] = r & 0xFF
-            pkt[5] = g & 0xFF
-            pkt[6] = b & 0xFF
-            pkt[7] = 0xEB
+            self._wake_aura_hid_controller(hid)
 
-            buf = ctypes.create_string_buffer(bytes(pkt), 64)
-            sent = bool(hid.HidD_SetFeature(self._hid_handle, buf, 64))
-            if not sent:
-                written = wintypes.DWORD(0)
-                sent = bool(kernel32.WriteFile(self._hid_handle, buf, 64, ctypes.byref(written), None))
-
+            pkt = bytes([0x5D, 0xB3, 0x00, mode_id & 0xFF, r & 0xFF, g & 0xFF, b & 0xFF, 0xEB])
+            sent = self._send_hid_packet(hid, pkt)
             if not sent:
                 err = ctypes.get_last_error()
                 self._close_hid()
                 return False, f"HID RGB write failed (err={err})"
 
-            apply_pkt = bytearray(64)
-            apply_pkt[0] = 0x5D
-            apply_pkt[1] = 0xB4
-            abuf = ctypes.create_string_buffer(bytes(apply_pkt), 64)
-            hid.HidD_SetFeature(self._hid_handle, abuf, 64)
-
+            # Latch / apply frame
+            self._send_hid_packet(hid, bytes([0x5D, 0xB4]))
             return True, f"HID 0x{self._hid_pid:04X}"
         except Exception as e:
             self._close_hid()
             return False, f"HID error: {str(e)[:40]}"
+
+    def detect_hardware(self) -> str:
+        """Probes available WMI & HID interfaces and returns a clear hardware status string."""
+        with self._lock:
+            self._auto_backend = None
+            backend = self._resolve_auto_backend()
+            return self._detected_label
 
     def _resolve_auto_backend(self) -> str:
         if self._auto_backend is not None:
@@ -400,19 +443,36 @@ class TUFKeyboardController:
             p56, _ = self._query_dsts(ASUS_WMI_DEVID_TUF_RGB_MODE)
             if p56:
                 self._auto_backend = "wmi_56"
+                self._detected_label = f"Detected: TUF WMI Gen 1 (0x00100056 via {self._dev_path})"
                 return self._auto_backend
             p5a, _ = self._query_dsts(ASUS_WMI_DEVID_TUF_RGB_MODE2)
             if p5a:
                 self._auto_backend = "wmi_5a"
+                self._detected_label = f"Detected: TUF WMI Gen 2 (0x0010005A via {self._dev_path})"
                 return self._auto_backend
 
-        hid_path, _ = _find_asus_aura_hid_path()
+        hid_path, hid_pid, _, _ = _find_asus_aura_hid_info()
         if hid_path:
             self._auto_backend = "hid"
+            self._detected_label = f"Detected: ASUS Aura HID (0x0B05:0x{hid_pid:04X})"
+            return self._auto_backend
+
+        if wmi_ok:
+            self._auto_backend = "wmi_56"
+            self._detected_label = f"Connected: ACPI WMI Fallback ({self._dev_path})"
             return self._auto_backend
 
         self._auto_backend = "wmi_56"
+        self._detected_label = "No ASUS ACPI/HID Interface Found (Run as Admin)"
         return self._auto_backend
+
+    def _send_wmi_color(self, dev_id: int, r: int, g: int, b: int, mode_id: int, save_ec: bool) -> tuple[bool, str]:
+        cmd_byte = 0xB3 if save_ec else 0xB4
+        ctrl1 = cmd_byte | ((mode_id & 0xFF) << 8) | (r << 16) | (g << 24)
+        ctrl2 = (b & 0xFF) | (0xEB << 8)
+        payload = struct.pack("<III", dev_id, ctrl1, ctrl2)
+        ok, _, ret_str = self._send_raw_devs(payload)
+        return ok, ret_str
 
     def set_color(
         self,
@@ -427,8 +487,9 @@ class TUFKeyboardController:
             if swap_rg:
                 r, g = g, r
             mode_id = MODE_MAP.get(mode_name, 0)
+            is_auto = fmt.startswith("Auto-Detect")
 
-            if fmt.startswith("Auto-Detect"):
+            if is_auto:
                 backend = self._resolve_auto_backend()
             elif "0x0010005A" in fmt:
                 backend = "wmi_5a"
@@ -439,17 +500,29 @@ class TUFKeyboardController:
 
             if backend == "hid":
                 ok, tag = self._send_aura_hid_color(r, g, b, mode_id)
-                if not ok:
+                if ok:
+                    return True, f"Synced {hex_color.upper()} via {tag}"
+                if not is_auto:
                     return False, tag
-                return True, f"Synced {hex_color.upper()} via {tag}"
+                # Auto-detect fallback to WMI if HID fails
+                backend = "wmi_56"
 
             dev_id = ASUS_WMI_DEVID_TUF_RGB_MODE2 if backend == "wmi_5a" else ASUS_WMI_DEVID_TUF_RGB_MODE
-            cmd_byte = 0xB3 if "0xB3" in fmt else 0xB4
-            ctrl1 = cmd_byte | ((mode_id & 0xFF) << 8) | (r << 16) | (g << 24)
-            ctrl2 = (b & 0xFF) | (0xEB << 8)
-            payload = struct.pack("<III", dev_id, ctrl1, ctrl2)
-
-            ok, _, ret_str = self._send_raw_devs(payload)
+            save_ec = ("0xB3" in fmt)
+            ok, ret_str = self._send_wmi_color(dev_id, r, g, b, mode_id, save_ec)
+            if not ok and is_auto:
+                # Try alternate WMI DEVID before giving up
+                alt_id = ASUS_WMI_DEVID_TUF_RGB_MODE if dev_id == ASUS_WMI_DEVID_TUF_RGB_MODE2 else ASUS_WMI_DEVID_TUF_RGB_MODE2
+                ok_alt, ret_alt = self._send_wmi_color(alt_id, r, g, b, mode_id, save_ec)
+                if ok_alt:
+                    self._auto_backend = "wmi_5a" if alt_id == ASUS_WMI_DEVID_TUF_RGB_MODE2 else "wmi_56"
+                    return True, f"Synced {hex_color.upper()} [0x{alt_id:08X}] ({ret_alt})"
+                # Finally try Aura HID fallback
+                ok_hid, tag_hid = self._send_aura_hid_color(r, g, b, mode_id)
+                if ok_hid:
+                    self._auto_backend = "hid"
+                    return True, f"Synced {hex_color.upper()} via {tag_hid}"
+                return False, ret_str
             if not ok:
                 return False, ret_str
             return True, f"Synced {hex_color.upper()} [0x{dev_id:08X}] ({ret_str})"
@@ -462,6 +535,7 @@ class TUFKeyboardController:
                 pass
         self._hid_handle = None
         self._hid_path = None
+        self._hid_initialized = False
 
     def close(self):
         if self._handle and self._handle != INVALID_HANDLE_VALUE:
