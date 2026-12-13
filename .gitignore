@@ -8,3 +8,5 @@ dist/
 venv/
 .DS_Store
 Thumbs.db
+python_path.txt
+pythonw_path.txt

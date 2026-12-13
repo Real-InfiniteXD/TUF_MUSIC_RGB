@@ -1,11 +1,11 @@
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
-import sys, threading, time, json, os, math, queue, colorsys, ctypes, copy, struct, zlib, webbrowser
+import sys, threading, time, json, os, math, queue, colorsys, ctypes, copy, struct, zlib, webbrowser, subprocess
 from ctypes import wintypes
 import numpy as np
-from TUF_Keyboard import TUFKeyboardController, PACKET_FORMATS
+from TUF_Keyboard import TUFKeyboardController, PACKET_FORMATS, normalize_packet_format, is_windows_dynamic_lighting_enabled, disable_windows_dynamic_lighting
 
-APP_VERSION = "5.9"
+APP_VERSION = "6.2"
 SUPPORT_URL = "https://buymeacoffee.com/infinitexd"
 APP_NAME = "TUF Music RGB"
 APP_TITLE = "TUF MUSIC RGB"
@@ -1690,6 +1690,7 @@ class TUFMusicRGB:
         self.kb_style = tk.StringVar(value=KB_STYLE_MODES[0])
         self._last_kb_send = 0.0
         self._last_sent_rgb = (-1, -1, -1)
+        self._test_hold_until = 0.0
         self._ui_sleeping = False
         self._last_ui_draw = 0.0
         self._last_tick_perf = time.perf_counter()
@@ -2116,8 +2117,8 @@ class TUFMusicRGB:
             self.mode.set(saved_mode if saved_mode in VALID_MODES else "Spectrum")
             self.swap_rg.set(bool(d.get("swap_rg", False)))
             self.low_cpu_bg.set(bool(d.get("low_cpu_bg", True)))
-            if d.get("packet_fmt") in PACKET_FORMATS:
-                self.packet_fmt.set(d["packet_fmt"])
+            if d.get("packet_fmt"):
+                self.packet_fmt.set(normalize_packet_format(d.get("packet_fmt")))
             self.presets = d.get("presets", {})
 
             saved_ms = d.get("mode_settings")
@@ -2319,6 +2320,11 @@ class TUFMusicRGB:
             bg=BG_INPUT, fg=CYBER_CYAN, relief="flat", padx=8, pady=3,
             font=("Segoe UI", 8, "bold"), cursor="hand2"
         ).pack(side="left", padx=(6, 0))
+        tk.Button(
+            hw_row1, text="⚡ Calibration Wizard", command=self._launch_calibration_wizard,
+            bg="#0d6e3a", fg="white", activebackground=TACTICAL_GREEN, activeforeground="#08090d",
+            relief="flat", padx=9, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        ).pack(side="left", padx=(6, 0))
 
         for lbl, hex_c, bg_c in (
             ("Test Red", "#ff1e38", "#6e101c"),
@@ -2448,7 +2454,25 @@ class TUFMusicRGB:
     def _probe_kb_hardware(self):
         try:
             detected = self.kb.detect_hardware()
+            if is_windows_dynamic_lighting_enabled():
+                detected += "  [⚠ Win11 Dynamic Lighting ON]"
             self.root.after(0, lambda: self.keyboard_status.set(detected))
+        except Exception:
+            pass
+
+    def _launch_calibration_wizard(self):
+        wiz = os.path.join(APP_DIR, "TUF_Hardware_Wizard.py")
+        if not os.path.isfile(wiz):
+            messagebox.showerror("Wizard Missing", "TUF_Hardware_Wizard.py was not found in the app folder.")
+            return
+        exe = sys.executable
+        if exe.lower().endswith("python.exe"):
+            pyw = exe[:-10] + "pythonw.exe"
+            if os.path.isfile(pyw):
+                exe = pyw
+        self.close()
+        try:
+            subprocess.Popen([exe, wiz, "--launch-app"], cwd=APP_DIR)
         except Exception:
             pass
 
@@ -2873,11 +2897,13 @@ class TUFMusicRGB:
         ttk.Scale(parent, from_=lo, to=hi, variable=var, command=on_slide).pack(fill="x")
 
     def send_kb_test(self, hex_color: str, label: str):
-        self.kb_live_sync.set(False)
+        # Hold test color briefly (2.5s) instead of permanently unchecking Stream Live Output
+        self._test_hold_until = time.time() + 2.5
+        self._last_sent_rgb = (-1, -1, -1)
         fmt = self.packet_fmt.get()
         swap = bool(self.swap_rg.get())
         self.preview.itemconfigure(self.kb_preview_swatch, fill=hex_color)
-        self.preview.itemconfigure(self.kb_hex_text, text=f"LIVE KEYBOARD BAR  {hex_color.upper()}")
+        self.preview.itemconfigure(self.kb_hex_text, text=f"TEST COLOR ({label.upper()})  {hex_color.upper()}")
         self.keyboard_status.set(f"Sending {label}...")
 
         def worker():
@@ -2921,6 +2947,8 @@ class TUFMusicRGB:
     def choose_colour(self, which):
         chosen = colorchooser.askcolor(color=getattr(self, which), title="Select " + which + " color")[1]
         if chosen:
+            self.kb_live_sync.set(True)
+            self._test_hold_until = 0.0
             setattr(self, which, chosen.lower())
             sw = getattr(self, which + "_swatch", None)
             if sw is not None and sw.winfo_exists():
@@ -2944,6 +2972,8 @@ class TUFMusicRGB:
         if not AUDIO_AVAILABLE:
             messagebox.showerror("Missing Dependency", "Run SETUP.bat first, then reopen TUF Music RGB.")
             return
+        self.kb_live_sync.set(True)
+        self._test_hold_until = 0.0
         self.dsp.reset()
         self._sync_custom_dsp()
         self.audio_on = True
@@ -3233,7 +3263,7 @@ class TUFMusicRGB:
                 return self._gamma_led(self._vibrant_mix_tuple(self.primary, self.secondary, e_c, dyn_scale))
             return self._vibrant_mix_tuple(self.primary, self.secondary, e_c, max_k)
 
-        if self.kb_live_sync.get():
+        if self.kb_live_sync.get() and t >= self._test_hold_until:
             if mode == "Screen Sync":
                 tgt = self._screen_target_rgb if self.screen_sync_on else (0, 0, 0)
                 kb_rgb = self._step_screen_spring_oklab(tgt, dt, self.smoothing.get(), max_k)
@@ -3317,8 +3347,22 @@ class TUFMusicRGB:
             lx = bar_x0 + 18 + k_idx * 18
             self.preview.coords(line_id, lx, 13, lx, 31)
 
-        self.preview.itemconfigure(self.kb_preview_swatch, fill=kb_hex)
-        if mode in ("Reactive Keypress", "Keypress + Music Hybrid"):
+        if t < self._test_hold_until:
+            pass
+        elif not self.kb_live_sync.get():
+            self.preview.itemconfigure(self.kb_preview_swatch, fill="#1b2030")
+            self.preview.itemconfigure(
+                self.kb_hex_text,
+                text="LIVE KEYBOARD OUTPUT PAUSED  [ENABLE IN ⚙ HARDWARE]"
+            )
+            self.preview.itemconfigure(self.hud_subtitle_text, text=f"// EFFECT: {mode.upper()}  (LIVE SYNC PAUSED)")
+            if not is_audio_mode:
+                return
+        else:
+            self.preview.itemconfigure(self.kb_preview_swatch, fill=kb_hex)
+        if t < self._test_hold_until or not self.kb_live_sync.get():
+            pass
+        elif mode in ("Reactive Keypress", "Keypress + Music Hybrid"):
             state_tag = "HOLD" if self._key_is_held else ("FADE" if key_flash_e > 0.0 else "IDLE")
             self.preview.itemconfigure(
                 self.kb_hex_text,
